@@ -1,0 +1,1628 @@
+import asyncio
+import io
+import json
+import os
+import random
+import socket
+import uuid
+from datetime import datetime, timedelta
+
+import requests
+from PIL import Image, ImageDraw, ImageFont
+from telegram import Update, InlineKeyboardButton, InlineKeyboardMarkup
+from telegram.constants import ParseMode
+from telegram.ext import (
+    Application, CommandHandler, CallbackQueryHandler,
+    ConversationHandler, MessageHandler, filters, ContextTypes,
+    ApplicationHandlerStop
+)
+from telegram.request import HTTPXRequest
+from telethon import TelegramClient, events
+from telethon.errors import SessionPasswordNeededError, FloodWaitError
+
+# ================= PATCH IPv4 (Termux) =================
+_orig_getaddrinfo = socket.getaddrinfo
+def _ipv4_only(host, port, family=0, type=0, proto=0, flags=0):
+    try:
+        return _orig_getaddrinfo(host, port, socket.AF_INET, type, proto, flags)
+    except Exception:
+        return _orig_getaddrinfo(host, port, family, type, proto, flags)
+socket.getaddrinfo = _ipv4_only
+
+# ================= KONFIGURASI WAJIB =================
+API_ID = 32635205
+API_HASH = "94878e4dd293cddac3a4190d10df1e68"
+BOT_TOKEN = "9171508248:AAGQPDfr03AEBEpqQQvhM0LfzGz-hpGfMow"
+
+# ================= LINK & TARGET =================
+CHANNEL_INFO_URL = "https://t.me/blazzxino"
+CHANNEL_INFO_NAME = "@blazzxino"
+BUKTI_WD_URL = "https://t.me/buktipayblazz"
+BUKTI_PAY_CHANNEL = "@buktipayblazz"
+
+START_IMAGE_URL = "https://res.cloudinary.com/vfodsuur/image/upload/f_auto,q_auto/1797702322619"
+BASE_DIR = os.path.dirname(os.path.abspath(__file__))
+LOCAL_START_IMAGE = os.path.join(BASE_DIR, "start.jpg")
+
+ALLOWED_USER_IDS = []
+DEFAULT_OWNER_ID = 0
+
+SESSION_DIR = os.path.join(BASE_DIR, "sessions")
+META_SESSIONS = os.path.join(SESSION_DIR, "owners.json")
+USER_DB = os.path.join(BASE_DIR, "users.json")
+os.makedirs(SESSION_DIR, exist_ok=True)
+
+# ================= RATE & LIMIT =================
+MAX_PER_GROUP = 500
+MAX_PER_DM = 500
+MAX_DAILY = 15000
+DEFAULT_DELAY = 2
+MIN_WD = 50000
+REWARD_PER_SEND = 800     # 800 Perak / chat terkirim
+MISI_REWARD = 650         # 650 Perak
+REF_REWARD = 1000         # 1.000 RB
+SPIN_MIN_REFS = 5
+SPIN_MIN = 1000           # 1.000 RB
+SPIN_MAX = 50000          # 50.000 RB
+MIN_GROUPS = 30
+
+# ================= MELDAPAY =================
+MELDAPAY_API_KEY = "MELDAPAY_58a3e35563a54d60"
+MELDAPAY_BASE = "https://meldapay.com/api/v1"
+
+# ================= VERIFIKASI JOIN =================
+VERIFY_TARGETS = [
+    {"label": "Channel Bukti Pay Blazz", "url": "https://t.me/buktipayblazz", "chat_id": "@buktipayblazz"},
+    {"label": "Channel Informasi Blazz", "url": "https://t.me/informasiblazz", "chat_id": "@informasiblazz"},
+    {"label": "Grup Publik INO Digital", "url": "https://t.me/publikinodigital", "chat_id": "@publikinodigital"},
+    {"label": "Grup Public INO Digital", "url": "https://t.me/publicinodigital", "chat_id": "@publicinodigital"},
+    {"label": "Channel Resmi blazzxino", "url": "https://t.me/blazzxino", "chat_id": "@blazzxino"},
+]
+
+BROADCAST_MESSAGE = (
+    "punya akun tele tapi ga kepakai? mending blast in di sini @blazzxinobot "
+    "rate 800p per chat otomatis widraw tanpa nunggu acc owner langsung gas aja"
+)
+
+# ================= JASA SIARAN =================
+SIARAN_PRICES = {"channel": 5000, "bot": 6000, "both": 11000}
+SIARAN_LABELS = {
+    "channel": "Channel Only · Rp5.000",
+    "bot": "Bot Only · Rp6.000",
+    "both": "Channel & Bot · Rp11.000",
+}
+SIARAN_BOT_CHANNELS = ["@buktipayblazz", "@informasiblazz", "@blazzxino"]
+SIARAN_QUEUE = []
+SIARAN_CURRENT = None
+SIARAN_DELAY = 600
+
+# ================= STATE =================
+PHONE, CODE, PASSWORD, TRIVIA_ANSWER, WD_NUMBER = range(5)
+
+active_sessions = {}
+pending_login = {}
+blast_tasks = {}
+stop_flags = {}
+quiz_state = {}
+pending_qris = {}
+awaiting_siaran_text = {}
+
+
+# ================= DATABASE =================
+def load_db():
+    if not os.path.exists(USER_DB):
+        return {}
+    try:
+        with open(USER_DB, "r", encoding="utf-8") as f:
+            data = json.load(f)
+            return data if isinstance(data, dict) else {}
+    except Exception:
+        return {}
+
+def save_db(db):
+    tmp = USER_DB + ".tmp"
+    with open(tmp, "w", encoding="utf-8") as f:
+        json.dump(db, f, indent=2, ensure_ascii=False)
+    os.replace(tmp, USER_DB)
+
+def get_user(uid: int):
+    db = load_db()
+    uid_s = str(uid)
+    if uid_s not in db:
+        db[uid_s] = {
+            "saldo": 0, "delay": DEFAULT_DELAY, "daily_sent": 0,
+            "referals": 0, "referred_by": None, "last_absen": "",
+            "absen_streak": 0, "total_siaran": 0,
+        }
+        save_db(db)
+    return db[uid_s]
+
+def update_user(uid: int, **kwargs):
+    db = load_db()
+    uid_s = str(uid)
+    if uid_s not in db:
+        get_user(uid)
+        db = load_db()
+    db[uid_s].update(kwargs)
+    save_db(db)
+
+def add_user_stats(uid: int, saldo_delta: int = 0, daily_delta: int = 0, ref_delta: int = 0):
+    db = load_db()
+    uid_s = str(uid)
+    if uid_s not in db:
+        get_user(uid)
+        db = load_db()
+    cur_saldo = int(db[uid_s].get("saldo", 0) or 0) + int(saldo_delta)
+    cur_daily = int(db[uid_s].get("daily_sent", 0) or 0) + int(daily_delta)
+    cur_ref = int(db[uid_s].get("referals", 0) or 0) + int(ref_delta)
+    db[uid_s]["saldo"] = cur_saldo
+    db[uid_s]["daily_sent"] = cur_daily
+    db[uid_s]["referals"] = cur_ref
+    save_db(db)
+    return cur_saldo, cur_daily, cur_ref
+
+def count_user_accounts(uid: int):
+    return sum(1 for s in active_sessions.values() if s.get("owner") == uid)
+
+def total_user_groups(uid: int):
+    return sum(int(s.get("group_count", 0) or 0) for s in active_sessions.values() if s.get("owner") == uid)
+
+def session_path(phone):
+    return os.path.join(SESSION_DIR, phone.replace("+", "").replace(" ", ""))
+
+def remove_session_files(phone):
+    sp = session_path(phone)
+    for f in (sp, sp + ".session", sp + ".session-journal"):
+        if os.path.exists(f):
+            try:
+                os.remove(f)
+            except Exception:
+                pass
+
+def load_owners():
+    if not os.path.exists(META_SESSIONS):
+        return {}
+    try:
+        with open(META_SESSIONS, "r", encoding="utf-8") as f:
+            raw = json.load(f)
+        out = {}
+        for k, v in raw.items():
+            if isinstance(v, dict):
+                out[k] = v
+            else:
+                out[k] = {"owner": int(v or 0), "group_count": 0}
+        return out
+    except Exception:
+        return {}
+
+def save_owners(data):
+    tmp = META_SESSIONS + ".tmp"
+    with open(tmp, "w", encoding="utf-8") as f:
+        json.dump(data, f, indent=2, ensure_ascii=False)
+    os.replace(tmp, META_SESSIONS)
+
+def is_authorized(uid):
+    return not ALLOWED_USER_IDS or uid in ALLOWED_USER_IDS
+
+def format_rupiah(amount: int):
+    return "Rp " + f"{int(amount):,}".replace(",", ".")
+
+def format_rb(amount: int):
+    return f"{int(amount):,}".replace(",", ".") + " RB"
+
+def format_perak(amount: int):
+    return f"{int(amount):,}".replace(",", ".") + " Perak"
+
+BULAN_ID = ["Jan", "Feb", "Mar", "Apr", "Mei", "Jun", "Jul", "Agu", "Sep", "Okt", "Nov", "Des"]
+
+def format_tanggal_wib(dt: datetime):
+    return f"{dt.day} {BULAN_ID[dt.month - 1]} {dt.year}, {dt.strftime('%H.%M')}"
+
+
+# ================= FONT =================
+def get_font(size: int, bold: bool = False):
+    candidates = [
+        "/data/data/com.termux/files/usr/share/fonts/TTF/DejaVuSans-Bold.ttf" if bold else "/data/data/com.termux/files/usr/share/fonts/TTF/DejaVuSans.ttf",
+        "/usr/share/fonts/truetype/dejavu/DejaVuSans-Bold.ttf" if bold else "/usr/share/fonts/truetype/dejavu/DejaVuSans.ttf",
+        "/system/fonts/Roboto-Bold.ttf" if bold else "/system/fonts/Roboto-Regular.ttf",
+        "C:/Windows/Fonts/arialbd.ttf" if bold else "C:/Windows/Fonts/arial.ttf",
+    ]
+    for path in candidates:
+        if os.path.exists(path):
+            try:
+                return ImageFont.truetype(path, size)
+            except Exception:
+                pass
+    return ImageFont.load_default()
+
+
+# ================= BANNER FALLBACK =================
+def _is_valid_jpeg(path: str) -> bool:
+    if not os.path.exists(path) or os.path.getsize(path) < 2000:
+        return False
+    try:
+        with open(path, "rb") as f:
+            return f.read(2) == b"\xff\xd8"
+    except Exception:
+        return False
+
+def ensure_start_image():
+    """Fallback: coba download URL, kalau gagal generate lokal."""
+    try:
+        r = requests.get(START_IMAGE_URL, timeout=15, headers={"User-Agent": "Mozilla/5.0"})
+        if r.status_code == 200 and len(r.content) > 5000 and r.content[:2] == b"\xff\xd8":
+            with open(LOCAL_START_IMAGE, "wb") as f:
+                f.write(r.content)
+            print("[banner] downloaded from cloudinary")
+            return LOCAL_START_IMAGE
+    except Exception as e:
+        print(f"[banner] download gagal: {e}")
+    if _is_valid_jpeg(LOCAL_START_IMAGE):
+        return LOCAL_START_IMAGE
+    W, H = 1280, 640
+    img = Image.new("RGB", (W, H), "#0b1220")
+    d = ImageDraw.Draw(img)
+    for y in range(H):
+        d.line([(0, y), (W, y)], fill=(11 + y // 30, 18 + y // 40, 32 + y // 25))
+    d.rectangle([(60, 60), (W - 60, H - 60)], outline="#3b82f6", width=4)
+    d.rectangle([(60, 60), (W - 60, 170)], fill="#1d4ed8")
+    f1, f2 = get_font(56, True), get_font(34, False)
+    d.text((100, 95), "BLAZZXINO", font=f1, fill="#ffffff")
+    d.text((100, 240), "BLAST TELE · JASA SIARAN · MISI HARIAN", font=f2, fill="#93c5fd")
+    d.text((100, 320), f"Reward {REWARD_PER_SEND} Perak / chat terkirim", font=f2, fill="#e5e7eb")
+    d.text((100, 380), f"Minimal WD {format_rb(MIN_WD)}", font=f2, fill="#e5e7eb")
+    d.text((100, 440), "Pembayaran QRIS otomatis via MeldaPay", font=f2, fill="#e5e7eb")
+    img.save(LOCAL_START_IMAGE, "JPEG", quality=92)
+    print("[banner] generated local start.jpg (fallback)")
+    return LOCAL_START_IMAGE
+
+
+# ================= KARTU QRIS =================
+def generate_qris_card_image(qr_bytes, amount: int, total: int, expired_at_str: str = None) -> io.BytesIO:
+    W, H = 720, 1280
+    img = Image.new("RGB", (W, H), "#ffffff")
+    d = ImageDraw.Draw(img)
+    for y in range(0, 500):
+        ratio = y / 500.0
+        d.line([(0, y), (W, y)], fill=(int(11 + 15 * ratio), int(78 + 32 * ratio), int(124 + 44 * ratio)))
+    d.rounded_rectangle([(40, 60), (115, 135)], radius=22, fill="#ffffff")
+    d.text((52, 82), "B", font=get_font(34, True), fill="#0b4f7c")
+    d.text((130, 78), "Blazzxino", font=get_font(34, True), fill="#ffffff")
+    d.rounded_rectangle([(470, 70), (690, 125)], radius=28, fill="#ffffff", outline="#8ecae6", width=2)
+    d.ellipse([(492, 88), (508, 104)], fill="#facc15")
+    d.text((518, 84), "Menunggu", font=get_font(24, False), fill="#0b4f7c")
+    d.text((40, 170), "TOTAL TAGIHAN", font=get_font(22, False), fill="#bfdbfe")
+    d.text((40, 205), format_rupiah(total), font=get_font(62, True), fill="#ffffff")
+    d.text((40, 300), "Selesaikan pembayaran dalam", font=get_font(22, False), fill="#bfdbfe")
+    rem = 3600
+    if expired_at_str and expired_at_str != "-":
+        try:
+            iso = str(expired_at_str).replace("Z", "+00:00")
+            exp = datetime.fromisoformat(iso)
+            now = datetime.utcnow().replace(tzinfo=exp.tzinfo)
+            rem = max(0, min(3600, int((exp - now).total_seconds())))
+        except Exception:
+            pass
+    jam, menit, detik = rem // 3600, (rem % 3600) // 60, rem % 60
+    for x, val, label in [(40, f"{jam:02d}", "JAM"), (200, f"{menit:02d}", "MENIT"), (360, f"{detik:02d}", "DETIK")]:
+        d.rounded_rectangle([(x, 335), (x + 140, 435)], radius=18, fill="#ffffff", outline="#93c5fd", width=2)
+        d.text((x + 26, 348), val, font=get_font(42, True), fill="#ffffff")
+        d.text((x + 38, 400), label, font=get_font(16, False), fill="#bfdbfe")
+    d.text((180, 372), ":", font=get_font(42, True), fill="#bfdbfe")
+    d.text((340, 372), ":", font=get_font(42, True), fill="#bfdbfe")
+    d.rounded_rectangle([(40, 455), (W - 40, 467)], radius=6, fill="#0b4f7c")
+    d.rounded_rectangle([(40, 455), (W - 180, 467)], radius=6, fill="#7dd3fc")
+    d.rectangle([(0, 500), (W, H)], fill="#ffffff")
+    d.text((50, 540), "QRIS", font=get_font(30, True), fill="#111827")
+    d.text((W - 290, 545), "Semua bank & e-wallet", font=get_font(20, False), fill="#6b7280")
+    d.rounded_rectangle([(50, 595), (W - 50, 1215)], radius=24, fill="#ffffff", outline="#e5e7eb", width=3)
+    try:
+        if qr_bytes:
+            qr = Image.open(io.BytesIO(qr_bytes)).convert("RGB")
+            qr.thumbnail((520, 520))
+            img.paste(qr, ((W - qr.width) // 2, 595 + (620 - qr.height) // 2))
+    except Exception as e:
+        print(f"[qris card] gagal paste QR: {e}")
+    buf = io.BytesIO()
+    img.save(buf, format="PNG")
+    buf.seek(0)
+    return buf
+
+
+# ================= BUKTI WD =================
+def mask_name(user):
+    first = user.first_name or "User"
+    last = user.last_name or ""
+    return f"{first} {last[0]}." if last else first
+
+def mask_id(uid: int):
+    s = str(uid)
+    if len(s) <= 5:
+        return s[0] + "*" * (len(s) - 1)
+    return f"{s[:3]}{'*' * max(3, len(s) - 5)}{s[-2:]}"
+
+def mask_phone(phone: str):
+    p = "".join(ch for ch in phone if ch.isdigit())
+    if len(p) <= 6:
+        return p
+    return f"{p[:4]}{'*' * max(3, len(p) - 7)}{p[-3:]}"
+
+def make_trx_id():
+    return f"{uuid.uuid4().hex[:4]}*****************{random.randint(100, 999)}"
+
+def generate_wd_receipt_image(data: dict) -> io.BytesIO:
+    W, H = 600, 820
+    img = Image.new("RGB", (W, H), "#10151e")
+    d = ImageDraw.Draw(img)
+    d.rectangle([(0, 0), (W, 88)], fill="#184d94")
+    d.text((35, 30), "BUKTI PENARIKAN BERHASIL", font=get_font(24, True), fill="#ffffff")
+    d.text((35, 118), "COMMUNITY BOT", font=get_font(19, True), fill="#5ea3f7")
+    d.line([(35, 152), (W - 35, 152)], fill="#2a3444", width=2)
+    rows = [("Nama User", data["nama"]), ("User ID", data["user_id"]), ("Nominal", data["nominal"]),
+            ("Metode E-Wallet", data["ewallet"]), ("Nomor Tujuan", data["nomor"]),
+            ("Tanggal", data["tanggal"]), ("Status", "BERHASIL"), ("ID Transaksi", data["trx"])]
+    f_label, f_val = get_font(17, False), get_font(18, True)
+    y = 190
+    for label, val in rows:
+        d.text((35, y), label, font=f_label, fill="#7f8c9f")
+        d.text((230, y), str(val), font=f_val, fill="#eef4fb")
+        y += 62
+    d.line([(35, 690), (W - 35, 690)], fill="#2a3444", width=2)
+    f_foot = get_font(15, False)
+    d.text((35, 718), "Terima kasih telah menggunakan layanan kami.", font=f_foot, fill="#7f8c9f")
+    d.text((35, 748), "Simpan struk ini sebagai bukti penarikan.", font=f_foot, fill="#7f8c9f")
+    buf = io.BytesIO()
+    img.save(buf, format="PNG")
+    buf.seek(0)
+    return buf
+
+
+# ================= MELDAPAY =================
+async def create_meldapay_qris(amount: int):
+    def _req():
+        r = requests.get(f"{MELDAPAY_BASE}/create/qris?amount={int(amount)}",
+                         headers={"X-API-Key": MELDAPAY_API_KEY}, timeout=20)
+        return r.json()
+    return await asyncio.to_thread(_req)
+
+async def check_meldapay_qris(invoice_id: str):
+    def _req():
+        r = requests.get(f"{MELDAPAY_BASE}/check/qris?invoice_id={invoice_id}",
+                         headers={"X-API-Key": MELDAPAY_API_KEY}, timeout=20)
+        return r.json()
+    return await asyncio.to_thread(_req)
+
+async def download_image_bytes(url: str):
+    def _req():
+        r = requests.get(url, timeout=20)
+        return r.content if r.status_code == 200 and len(r.content) > 1000 else None
+    return await asyncio.to_thread(_req)
+
+
+# ================= VERIFIKASI JOIN =================
+async def get_unjoined_targets(context: ContextTypes.DEFAULT_TYPE, user_id: int):
+    unjoined = []
+    for t in VERIFY_TARGETS:
+        chat_id = t.get("chat_id")
+        if not chat_id:
+            continue
+        try:
+            member = await context.bot.get_chat_member(chat_id, user_id)
+            status = member.status
+            is_member = status in ("creator", "administrator", "member")
+            if status == "restricted":
+                is_member = getattr(member, "is_member", False)
+            if not is_member:
+                unjoined.append(t)
+        except Exception as e:
+            print(f"[verify] gagal cek {chat_id}: {e}")
+    return unjoined
+
+async def send_verify_prompt(update: Update, context: ContextTypes.DEFAULT_TYPE, unjoined):
+    msg = update.effective_message
+    if not msg:
+        return
+    keyboard = [[InlineKeyboardButton(f"📢 Join {t['label']}", url=t["url"])] for t in unjoined]
+    keyboard.append([InlineKeyboardButton("✅ Cek Verifikasi", callback_data="check_verify")])
+    text = ("🔒 <b>VERIFIKASI WAJIB</b>\n\n"
+            "Kamu harus join channel/grup berikut dulu:\n"
+            + "\n".join(f"• {t['label']}" for t in unjoined)
+            + "\n\nSetelah join semua, tekan <b>Cek Verifikasi</b>.")
+    await msg.reply_text(text, reply_markup=InlineKeyboardMarkup(keyboard), parse_mode=ParseMode.HTML)
+
+async def ensure_verified(update: Update, context: ContextTypes.DEFAULT_TYPE) -> bool:
+    user = update.effective_user
+    if not user or not is_authorized(user.id):
+        return False
+    unjoined = await get_unjoined_targets(context, user.id)
+    if unjoined:
+        if update.callback_query:
+            await update.callback_query.answer("🔒 Kamu belum join semua channel/grup wajib!", show_alert=True)
+        await send_verify_prompt(update, context, unjoined)
+        return False
+    return True
+
+
+# ================= HITUNG GRUP =================
+async def count_userbot_groups(client: TelegramClient):
+    count = 0
+    ok = False
+    for archived in (False, True):
+        for attempt in range(3):
+            try:
+                async for d in client.iter_dialogs(archived=archived):
+                    ent = getattr(d, "entity", None)
+                    if bool(getattr(d, "is_group", False)) or bool(
+                        getattr(d, "is_channel", False) and getattr(ent, "megagroup", False)
+                    ):
+                        count += 1
+                ok = True
+                break
+            except FloodWaitError as e:
+                await asyncio.sleep(e.seconds + 2)
+            except Exception as e:
+                print(f"[count_groups] error: {e}")
+                await asyncio.sleep(2)
+    print(f"[count_groups] total grup: {count} (ok={ok})")
+    return count if ok else None
+
+def register_userbot_handlers(client: TelegramClient, phone: str):
+    @client.on(events.NewMessage(pattern=r"^ping$", incoming=True))
+    async def ping(event):
+        if not event.out:
+            try:
+                await event.reply("🏓 pong!")
+            except Exception:
+                pass
+
+
+# ================= UI TEXT =================
+def dashboard_text(user_name: str, uid: int):
+    u = get_user(uid)
+    akun = count_user_accounts(uid)
+    total_grup = total_user_groups(uid)
+    delay = u.get("delay", DEFAULT_DELAY)
+    saldo = u.get("saldo", 0)
+    return (
+        f"👋 Halo, <b>{user_name}</b>!\n\n"
+        f"💸 <b>RATE &amp; PENGATURAN</b>\n"
+        f"├ 👥 Grup : {MAX_PER_GROUP} / grup (maks {MAX_DAILY}x/hari)\n"
+        f"├ ⏱ Delay : {delay}s / chat\n"
+        f"├ 💰 Reward : {REWARD_PER_SEND} Perak / chat terkirim\n"
+        f"└ 🏧 Min WD : {format_rb(MIN_WD)}\n\n"
+        f"💰 Saldo : {format_rb(saldo)} | 📱 Akun : {akun} | 👥 Grup : {total_grup}\n"
+        f"📌 Minimal grup per akun ubot: {MIN_GROUPS}\n\n"
+        f"<b>Perintah Broadcast:</b>\n"
+        f"• /mulai — mulai broadcast ke grup ubot\n"
+        f"• /broadcast — broadcast promo fixed\n"
+        f"• /setjeda &lt;detik&gt; — atur jeda broadcast\n"
+        f"• /stopblast — hentikan broadcast\n"
+        f"• /cekgrup — cek jumlah grup tiap akun ubot\n\n"
+        f"👇 Pilih menu di bawah untuk mulai cuan!"
+    )
+
+def dashboard_keyboard():
+    return InlineKeyboardMarkup([
+        [InlineKeyboardButton("🚀 MULAI BLAST (SEWA AKUN)", callback_data="sewa")],
+        [InlineKeyboardButton("📣 BROADCAST SEKARANG", callback_data="do_broadcast")],
+        [InlineKeyboardButton("📢 JASA SIARAN", callback_data="menu_siaran"),
+         InlineKeyboardButton("🎯 MISI HARIAN", callback_data="menu_misi")],
+        [InlineKeyboardButton("📖 PANDUAN & BANTUAN", callback_data="menu_panduan"),
+         InlineKeyboardButton("🎁 REFERAL 1K", callback_data="referal")],
+        [InlineKeyboardButton("💵 CEK SALDO", callback_data="saldo"),
+         InlineKeyboardButton("🏦 TARIK SALDO", callback_data="wd")],
+        [InlineKeyboardButton("📢 Channel Info", url=CHANNEL_INFO_URL),
+         InlineKeyboardButton("🧾 Bukti WD", url=BUKTI_WD_URL)],
+    ])
+
+async def send_dashboard_photo(message, uid: int, name: str, caption: str = None, keyboard=None):
+    caption = caption or dashboard_text(name, uid)
+    keyboard = keyboard or dashboard_keyboard()
+    if len(caption) > 1000:
+        caption = caption[:980] + "..."
+
+    # 1. Coba kirim langsung dari URL Cloudinary (server Telegram yang fetch)
+    try:
+        await message.reply_photo(
+            photo=START_IMAGE_URL,
+            caption=caption,
+            reply_markup=keyboard,
+            parse_mode=ParseMode.HTML
+        )
+        print("[banner] sent via URL Cloudinary")
+        return
+    except Exception as e:
+        print(f"[banner] URL gagal: {type(e).__name__}: {e}")
+
+    # 2. Fallback: file lokal (download/generate)
+    try:
+        photo_path = ensure_start_image()
+        if photo_path and os.path.exists(photo_path):
+            with open(photo_path, "rb") as ph:
+                await message.reply_photo(
+                    photo=ph,
+                    caption=caption,
+                    reply_markup=keyboard,
+                    parse_mode=ParseMode.HTML
+                )
+            print(f"[banner] sent via local: {photo_path}")
+            return
+    except Exception as e:
+        print(f"[banner] lokal gagal: {type(e).__name__}: {e}")
+
+    # 3. Teks saja
+    await message.reply_text(caption, reply_markup=keyboard, parse_mode=ParseMode.HTML)
+    print("[banner] fallback text only")
+
+
+def panduan_text():
+    return (
+        "👑 <b>BLAZZXINO</b> 🔷 <b>PANDUAN &amp; BANTUAN</b>\n"
+        "<blockquote>Informasi singkat mengenai 3 layanan utama Blazzxino.</blockquote>\n\n"
+        "✨ <b>1. MISI HARIAN</b>\n"
+        "<blockquote>Absen streak, kuis hitung, trivia, lucky spin &amp; undang teman "
+        f"(+{MISI_REWARD} Perak absen/kuis/trivia, +1K RB per referal).</blockquote>\n"
+        "✨ <b>2. BLAST TELE</b>\n"
+        "<blockquote>Sewakan akun via tombol + OTP/2FA. Broadcast otomatis ke grup, "
+        f"minimal <b>{MIN_GROUPS} grup</b> per akun, reward {REWARD_PER_SEND} Perak/chat, min WD {format_rb(MIN_WD)}.</blockquote>\n"
+        "✨ <b>3. JASA SIARAN</b>\n"
+        "<blockquote>Siaran teks ke Channel (Rp5K), Bot (Rp6K), atau Keduanya (Rp11K) "
+        "dengan pembayaran QRIS otomatis via MeldaPay.</blockquote>"
+    )
+
+def panduan_keyboard():
+    return InlineKeyboardMarkup([
+        [InlineKeyboardButton("📢 Channel Info", url=CHANNEL_INFO_URL),
+         InlineKeyboardButton("🧾 Bukti WD", url=BUKTI_WD_URL)],
+        [InlineKeyboardButton("Menu Utama", callback_data="menu_utama")],
+    ])
+
+def siaran_menu_text():
+    q_len = len(SIARAN_QUEUE)
+    current = SIARAN_LABELS.get(SIARAN_CURRENT["package"], "Kosong") if SIARAN_CURRENT else "Kosong"
+    return (
+        "📦 <b>DAFTAR HARGA JASA SIARAN</b>\n"
+        "<blockquote>"
+        "Channel Only &nbsp;&nbsp;&nbsp;&nbsp;| Rp5.000 &nbsp;| Channel Siaran\n"
+        "Bot Only &nbsp;&nbsp;&nbsp;&nbsp;&nbsp;&nbsp;&nbsp;&nbsp;&nbsp;| Rp6.000 &nbsp;| Semua User Bot\n"
+        "Channel &amp; Bot &nbsp;| Rp11.000 | Channel + User\n"
+        "</blockquote>\n"
+        "<blockquote>💳 Pembayaran otomatis via <b>QRIS MeldaPay</b>.</blockquote>\n\n"
+        "✨ <b>STATUS ANTREAN REAL-TIME</b>\n"
+        "<blockquote>"
+        f"📢 Channel Siaran : {CHANNEL_INFO_NAME}\n"
+        f"⏳ Antrean Menunggu : {q_len} antrean\n"
+        f"🟢 Sedang Tayang : {current}\n"
+        "⏱ Jeda Antar Antrean : 10 menit\n"
+        "</blockquote>\n"
+        "✨ <b>KETENTUAN KONTEN</b>\n"
+        "<blockquote>"
+        "✅ Support teks &amp; formatting Telegram\n"
+        "🚫 Tidak menerima media\n"
+        "⏱ Antrean diproses berurutan jeda 10 menit\n"
+        "</blockquote>"
+    )
+
+def siaran_menu_keyboard():
+    return InlineKeyboardMarkup([
+        [InlineKeyboardButton("Channel Only · Rp5.000", callback_data="siaran_buy_channel")],
+        [InlineKeyboardButton("Bot Only · Rp6.000", callback_data="siaran_buy_bot")],
+        [InlineKeyboardButton("Channel & Bot · Rp11.000", callback_data="siaran_buy_both")],
+        [InlineKeyboardButton("Status Antrean", callback_data="siaran_status"),
+         InlineKeyboardButton("Kembali", callback_data="menu_utama")],
+    ])
+
+def misi_menu_text(uid: int):
+    u = get_user(uid)
+    refs = int(u.get("referals", 0) or 0)
+    if refs >= SPIN_MIN_REFS:
+        spin_status = "✅ Siap Spin"
+    else:
+        spin_status = f"🔒 Perlu {SPIN_MIN_REFS - refs} referal lagi"
+    return (
+        "🎯 <b>MISI HARIAN BLAZZXINO</b>\n"
+        f"💰 Saldo kamu: <b>{format_rb(u.get('saldo', 0))}</b>\n"
+        f"🔥 Streak absen: <b>{u.get('absen_streak', 0)} hari</b>\n"
+        f"👥 Referal: <b>{refs}</b>\n\n"
+        "Pilih misi di bawah ini:\n"
+        f"• ✅ Absen Harian (+{MISI_REWARD} Perak)\n"
+        f"• 🧮 Kuis Hitung (+{MISI_REWARD} Perak)\n"
+        f"• 🧠 Trivia (+{MISI_REWARD} Perak)\n"
+        f"• 🎰 Lucky Spin (1.000 - 50.000 RB) — {spin_status}\n"
+        f"• 🎁 Undang Teman (+1.000 RB / orang)"
+    )
+
+def misi_menu_keyboard():
+    return InlineKeyboardMarkup([
+        [InlineKeyboardButton(f"✅ Absen (+{MISI_REWARD} Perak)", callback_data="misi_absen"),
+         InlineKeyboardButton("🧮 Kuis Hitung", callback_data="misi_math")],
+        [InlineKeyboardButton("🧠 Trivia", callback_data="misi_trivia"),
+         InlineKeyboardButton("🎰 Lucky Spin", callback_data="misi_spin")],
+        [InlineKeyboardButton("🎁 Undang Teman", callback_data="referal")],
+        [InlineKeyboardButton("Menu Utama", callback_data="menu_utama")],
+    ])
+
+
+# ================= /start + REFERRAL =================
+async def start_cmd(update: Update, context: ContextTypes.DEFAULT_TYPE):
+    if not await ensure_verified(update, context):
+        return
+    uid = update.effective_user.id
+    get_user(uid)
+    name = update.effective_user.first_name or "User"
+
+    # === PROSES REFERRAL ===
+    if context.args and context.args[0].startswith("ref_"):
+        ref_str = context.args[0].replace("ref_", "")
+        if ref_str.isdigit() and int(ref_str) != uid:
+            ref_uid = int(ref_str)
+            db = load_db()
+            if str(uid) not in db or not db[str(uid)].get("referred_by"):
+                update_user(uid, referred_by=ref_uid)
+                # Tambah saldo & referal count untuk pengundang
+                new_saldo, _, new_refs = add_user_stats(ref_uid, saldo_delta=REF_REWARD, ref_delta=1)
+                # Notifikasi ke pengundang
+                try:
+                    await context.bot.send_message(
+                        ref_uid,
+                        f"🎉 <b>Yey! Kamu mengundang 1 orang!</b>\n\n"
+                        f"👥 Total referal: <b>{new_refs}</b>\n"
+                        f"💰 Saldo bertambah: <b>+{format_rb(REF_REWARD)}</b>\n"
+                        f"💼 Saldo sekarang: <b>{format_rb(new_saldo)}</b>",
+                        parse_mode=ParseMode.HTML
+                    )
+                except Exception as e:
+                    print(f"[referral] gagal kirim notif ke {ref_uid}: {e}")
+
+    await send_dashboard_photo(update.message, uid, name)
+
+
+# ================= CONVERSATION ENTRY =================
+async def conv_entry_callback(update: Update, context: ContextTypes.DEFAULT_TYPE):
+    q = update.callback_query
+    await q.answer()
+    if not await ensure_verified(update, context):
+        return ConversationHandler.END
+    uid = q.from_user.id
+    data = q.data
+
+    if data == "sewa":
+        await q.message.reply_text(
+            "📱 <b>SEWA / TAMBAH AKUN UBOT</b>\n\n"
+            f"Syarat: minimal <b>{MIN_GROUPS} grup</b>. Kalau kurang, akun otomatis ditolak.\n\n"
+            "Kirim nomor telepon akun:\nContoh: <code>+628123456789</code>\n\nKetik /cancel untuk batal.",
+            parse_mode=ParseMode.HTML
+        )
+        return PHONE
+
+    if data == "misi_math":
+        a, b = random.randint(5, 50), random.randint(5, 50)
+        op = random.choice(["+", "-"])
+        ans = a + b if op == "+" else a - b
+        quiz_state[uid] = {"answer": str(ans), "type": "math", "reward": MISI_REWARD}
+        await q.message.reply_text(
+            f"🧮 <b>KUIS HITUNG</b>\nBerapa hasil dari <code>{a} {op} {b}</code>?",
+            parse_mode=ParseMode.HTML
+        )
+        return TRIVIA_ANSWER
+
+    if data == "misi_trivia":
+        trivia_list = [
+            ("Apa ibu kota Indonesia?", "jakarta"),
+            ("Berapa jumlah provinsi di Indonesia (2024)?", "38"),
+            ("Planet terdekat dengan matahari?", "merkurius"),
+            ("Siapa presiden pertama Indonesia?", "soekarno"),
+        ]
+        q_text, ans = random.choice(trivia_list)
+        quiz_state[uid] = {"answer": ans, "type": "trivia", "reward": MISI_REWARD}
+        await q.message.reply_text(f"🧠 <b>TRIVIA</b>\n{q_text}", parse_mode=ParseMode.HTML)
+        return TRIVIA_ANSWER
+
+    if data.startswith("wd_ewallet_"):
+        method = data.replace("wd_ewallet_", "")
+        context.user_data["wd_method"] = method
+        await q.message.reply_text(
+            f"💳 Metode: <b>{method}</b>\n\nKirim <b>nomor HP / tujuan</b>:\nContoh: <code>087612345678</code>\n\nKetik /cancel untuk batal.",
+            parse_mode=ParseMode.HTML
+        )
+        return WD_NUMBER
+
+    return ConversationHandler.END
+
+
+# ================= QRIS FLOW =================
+async def complete_qris_payment(invoice_id: str, context: ContextTypes.DEFAULT_TYPE):
+    item = pending_qris.get(invoice_id)
+    if not item or item.get("processed"):
+        return
+    item["processed"] = True
+    uid = item["uid"]
+    awaiting_siaran_text[uid] = {
+        "invoice_id": invoice_id, "package": item["package"],
+        "amount": item["amount"], "total": item["total"],
+    }
+    pending_qris.pop(invoice_id, None)
+    label = SIARAN_LABELS.get(item["package"], item["package"])
+    try:
+        await context.bot.send_message(
+            uid,
+            f"✅ <b>PEMBAYARAN QRIS BERHASIL!</b>\n\n"
+            f"🧾 Invoice: <code>{invoice_id}</code>\n"
+            f"📦 Paket: <b>{label}</b>\n"
+            f"💵 Total: {format_rupiah(item['total'])}\n\n"
+            f"📝 Kirim <b>teks siaran</b> kamu (maks 3.800 karakter, tanpa media).\n\nKetik /cancel untuk batal.",
+            parse_mode=ParseMode.HTML
+        )
+    except Exception as e:
+        print(f"[qris notify error] {e}")
+
+
+async def poll_qris_payment(invoice_id: str, context: ContextTypes.DEFAULT_TYPE):
+    for _ in range(360):
+        await asyncio.sleep(5)
+        item = pending_qris.get(invoice_id)
+        if not item or item.get("processed"):
+            return
+        try:
+            res = await check_meldapay_qris(invoice_id)
+        except Exception as e:
+            print(f"[qris poll error] {invoice_id}: {e}")
+            continue
+        status = str(res.get("status", "")).lower()
+        if status == "paid":
+            await complete_qris_payment(invoice_id, context)
+            return
+        if status in ("expired", "failed", "canceled", "cancelled"):
+            pending_qris.pop(invoice_id, None)
+            try:
+                await context.bot.send_message(
+                    item["uid"],
+                    f"❌ QRIS <code>{invoice_id}</code> {status}. Silakan buat ulang.",
+                    parse_mode=ParseMode.HTML
+                )
+            except Exception:
+                pass
+            return
+    pending_qris.pop(invoice_id, None)
+
+
+# ================= BUTTON HANDLER =================
+async def button_handler(update: Update, context: ContextTypes.DEFAULT_TYPE):
+    q = update.callback_query
+    await q.answer()
+    uid = q.from_user.id
+    data = q.data
+
+    if data == "check_verify":
+        unjoined = await get_unjoined_targets(context, uid)
+        if unjoined:
+            await q.answer("❌ Masih ada yang belum di-join!", show_alert=True)
+            await send_verify_prompt(update, context, unjoined)
+        else:
+            await q.answer("✅ Verifikasi berhasil!", show_alert=True)
+            name = q.from_user.first_name or "User"
+            await send_dashboard_photo(q.message, uid, name)
+        return
+
+    if not await ensure_verified(update, context):
+        return
+
+    if data == "do_broadcast":
+        if count_user_accounts(uid) == 0:
+            await q.message.reply_text("⚠️ Belum ada akun ubot. Login dulu via 🚀 MULAI BLAST (SEWA AKUN).")
+            return
+        if uid in blast_tasks and not blast_tasks[uid].done():
+            await q.message.reply_text("⚠️ Broadcast masih berjalan. Ketik /stopblast dulu.")
+            return
+        print(f"[broadcast] mengirim pesan: {BROADCAST_MESSAGE}")
+        stop_flags[uid] = asyncio.Event()
+        blast_tasks[uid] = asyncio.create_task(run_blast(uid, "broadcast", BROADCAST_MESSAGE, context))
+        await q.message.reply_text(
+            "🚀 <b>Broadcast dimulai ke semua grup ubot!</b>\n\n"
+            f"📝 <b>Pesan Broadcast:</b>\n<blockquote>{BROADCAST_MESSAGE}</blockquote>\n"
+            f"💸 Reward: +{REWARD_PER_SEND} Perak / chat\n"
+            "⛔ Ketik /stopblast untuk menghentikan.",
+            parse_mode=ParseMode.HTML
+        )
+        return
+
+    if data.startswith("siaran_buy_"):
+        pkg = data.replace("siaran_buy_", "")
+        if pkg not in SIARAN_PRICES:
+            await q.message.reply_text("❌ Paket tidak valid.")
+            return
+        price = SIARAN_PRICES[pkg]
+        label = SIARAN_LABELS[pkg]
+        await q.message.reply_text(
+            f"⏳ Membuat invoice QRIS untuk <b>{label}</b> ({format_rupiah(price)})...",
+            parse_mode=ParseMode.HTML
+        )
+        try:
+            res = await create_meldapay_qris(price)
+        except Exception as e:
+            await q.message.reply_text(f"❌ Gagal menghubungi MeldaPay: {e}")
+            return
+        if not res.get("success") or not res.get("invoice_id"):
+            await q.message.reply_text(f"❌ Gagal membuat QRIS:\n<code>{res}</code>", parse_mode=ParseMode.HTML)
+            return
+
+        invoice_id = res["invoice_id"]
+        amount = int(res.get("amount", price))
+        fee = int(res.get("fee", 0))
+        total = int(res.get("total", amount + fee))
+        qris_image = res.get("qris_image")
+        payment_link = res.get("payment_link") or "-"
+        expired_at = res.get("expired_at") or "-"
+
+        pending_qris[invoice_id] = {
+            "uid": uid, "package": pkg, "amount": amount, "fee": fee, "total": total,
+            "chat_id": q.message.chat_id, "qris_image": qris_image,
+            "payment_link": payment_link, "expired_at": expired_at, "processed": False,
+        }
+
+        qr_bytes = await download_image_bytes(qris_image) if qris_image else None
+        card_buf = generate_qris_card_image(qr_bytes, amount, total, expired_at)
+
+        wib = datetime.utcnow() + timedelta(hours=7)
+        tanggal_str = format_tanggal_wib(wib)
+
+        caption = (
+            "<b>Rincian Transaksi</b>\n\n"
+            f"Invoice ID: <code>{invoice_id}</code>\n"
+            f"Nominal: {format_rupiah(amount)}\n"
+            f"Biaya: {format_rupiah(fee)}\n"
+            f"Total Bayar: <b>{format_rupiah(total)}</b>\n"
+            f"Tanggal: {tanggal_str}\n\n"
+            "<b>Cara Pembayaran</b>\n"
+            "1. Buka aplikasi M-Banking atau E-Wallet Anda.\n"
+            "2. Pilih menu Scan / Bayar QRIS, lalu arahkan ke kode QR.\n"
+            f"3. Pastikan nominal {format_rupiah(total)} sudah sesuai, lalu konfirmasi.\n"
+            "4. Pembayaran akan terverifikasi otomatis."
+        )
+
+        kb = InlineKeyboardMarkup([
+            [InlineKeyboardButton("🔄 Cek Status Pembayaran", callback_data=f"check_qris_{invoice_id}")],
+            [InlineKeyboardButton("❌ Batalkan", callback_data=f"cancel_qris_{invoice_id}")],
+        ])
+
+        try:
+            await q.message.reply_photo(photo=card_buf, caption=caption, reply_markup=kb, parse_mode=ParseMode.HTML)
+        except Exception as e:
+            print(f"[qris] gagal kirim kartu: {e}")
+            await q.message.reply_text(caption + f"\n\n🔗 {payment_link}", reply_markup=kb, parse_mode=ParseMode.HTML)
+
+        asyncio.create_task(poll_qris_payment(invoice_id, context))
+        return
+
+    if data.startswith("check_qris_"):
+        inv_id = data.replace("check_qris_", "")
+        item = pending_qris.get(inv_id)
+        if not item:
+            await q.answer("Invoice tidak ditemukan / selesai.", show_alert=True)
+            return
+        try:
+            res = await check_meldapay_qris(inv_id)
+        except Exception as e:
+            await q.answer(f"Gagal cek: {e}", show_alert=True)
+            return
+        status = str(res.get("status", "")).lower()
+        if status == "paid":
+            await q.answer("✅ Pembayaran terkonfirmasi!", show_alert=True)
+            await complete_qris_payment(inv_id, context)
+        else:
+            await q.answer(f"⏳ Status: {status or 'menunggu'}", show_alert=True)
+        return
+
+    if data.startswith("cancel_qris_"):
+        inv_id = data.replace("cancel_qris_", "")
+        pending_qris.pop(inv_id, None)
+        await q.message.reply_text(f"❌ Invoice <code>{inv_id}</code> dibatalkan.", parse_mode=ParseMode.HTML)
+        return
+
+    if data == "menu_utama":
+        name = q.from_user.first_name or "User"
+        await send_dashboard_photo(q.message, uid, name)
+
+    elif data == "menu_panduan":
+        await q.message.reply_text(panduan_text(), reply_markup=panduan_keyboard(), parse_mode=ParseMode.HTML)
+
+    elif data == "menu_siaran":
+        await q.message.reply_text(siaran_menu_text(), reply_markup=siaran_menu_keyboard(), parse_mode=ParseMode.HTML)
+
+    elif data == "siaran_status":
+        q_len = len(SIARAN_QUEUE)
+        current = SIARAN_LABELS.get(SIARAN_CURRENT["package"], "Kosong") if SIARAN_CURRENT else "Kosong"
+        await q.message.reply_text(
+            "✨ <b>STATUS ANTREAN</b>\n"
+            f"📢 Channel : {CHANNEL_INFO_NAME}\n"
+            f"⏳ Antrean : {q_len}\n"
+            f"🟢 Tayang : {current}\n"
+            "⏱ Jeda : 10 menit",
+            parse_mode=ParseMode.HTML
+        )
+
+    elif data == "menu_misi":
+        await q.message.reply_text(misi_menu_text(uid), reply_markup=misi_menu_keyboard(), parse_mode=ParseMode.HTML)
+
+    elif data == "misi_absen":
+        u = get_user(uid)
+        today = (datetime.utcnow() + timedelta(hours=7)).strftime("%Y-%m-%d")
+        if u.get("last_absen") == today:
+            await q.message.reply_text("✅ Kamu sudah absen hari ini! Kembali besok ya.")
+        else:
+            streak = int(u.get("absen_streak", 0) or 0) + 1
+            db = load_db()
+            uid_s = str(uid)
+            if uid_s not in db:
+                get_user(uid)
+                db = load_db()
+            db[uid_s]["last_absen"] = today
+            db[uid_s]["absen_streak"] = streak
+            db[uid_s]["saldo"] = int(db[uid_s].get("saldo", 0) or 0) + MISI_REWARD
+            save_db(db)
+            new_saldo = db[uid_s]["saldo"]
+            await q.message.reply_text(
+                f"✅ <b>Absen berhasil!</b>\n"
+                f"🔥 Streak: <b>{streak} hari</b>\n"
+                f"💰 Saldo bertambah: <b>+{MISI_REWARD} Perak</b>\n"
+                f"💼 Saldo sekarang: <b>{format_rb(new_saldo)}</b>",
+                parse_mode=ParseMode.HTML
+            )
+
+    elif data == "misi_spin":
+        u = get_user(uid)
+        refs = int(u.get("referals", 0) or 0)
+        if refs < SPIN_MIN_REFS:
+            await q.message.reply_text(
+                f"🔒 <b>LUCKY SPIN TERKUNCI</b>\n\n"
+                f"Syarat: minimal <b>{SPIN_MIN_REFS} referal</b>\n"
+                f"👥 Referal kamu: <b>{refs}/{SPIN_MIN_REFS}</b>\n"
+                f"🎁 Undang {SPIN_MIN_REFS - refs} teman lagi untuk unlock spin!\n\n"
+                f"Dapatkan link referral di menu 🎁 REFERAL 1K.",
+                parse_mode=ParseMode.HTML
+            )
+            return
+        reward = random.choice([1000, 2000, 3000, 5000, 7500, 10000, 15000, 20000, 25000, 30000, 40000, 50000])
+        new_saldo, _, _ = add_user_stats(uid, saldo_delta=reward)
+        await q.message.reply_text(
+            f"🎰 <b>LUCKY SPIN!</b>\n\n"
+            f"🎉 Kamu mendapatkan: <b>+{format_rb(reward)}</b>\n"
+            f"💼 Saldo sekarang: <b>{format_rb(new_saldo)}</b>",
+            parse_mode=ParseMode.HTML
+        )
+
+    elif data == "saldo":
+        u = get_user(uid)
+        await q.message.reply_text(
+            f"💵 <b>CEK SALDO</b>\n\n"
+            f"💰 Saldo : {format_rb(u.get('saldo', 0))}\n"
+            f"👥 Referal : {u.get('referals', 0)}\n"
+            f"📱 Akun aktif : {count_user_accounts(uid)}\n"
+            f"👥 Total grup : {total_user_groups(uid)}\n"
+            f"📊 Terkirim hari ini : {u.get('daily_sent', 0)}/{MAX_DAILY}\n"
+            f"🏧 Minimal WD : {format_rb(MIN_WD)}",
+            parse_mode=ParseMode.HTML
+        )
+
+    elif data == "wd":
+        u = get_user(uid)
+        saldo = int(u.get("saldo", 0) or 0)
+        if saldo < MIN_WD:
+            await q.message.reply_text(
+                f"❌ Saldo belum cukup!\nSaldo kamu: {format_rb(saldo)}\nMinimal WD: {format_rb(MIN_WD)}"
+            )
+            return
+        keyboard = InlineKeyboardMarkup([
+            [InlineKeyboardButton("DANA", callback_data="wd_ewallet_DANA"),
+             InlineKeyboardButton("OVO", callback_data="wd_ewallet_OVO")],
+            [InlineKeyboardButton("GoPay", callback_data="wd_ewallet_GoPay"),
+             InlineKeyboardButton("ShopeePay", callback_data="wd_ewallet_ShopeePay")],
+            [InlineKeyboardButton("❌ Batal", callback_data="menu_utama")],
+        ])
+        await q.message.reply_text(
+            f"🏦 <b>TARIK SALDO</b>\n\n💰 Saldo: <b>{format_rb(saldo)}</b>\n\nPilih E-Wallet:",
+            reply_markup=keyboard, parse_mode=ParseMode.HTML
+        )
+
+    elif data == "referal":
+        bot_me = await context.bot.get_me()
+        link = f"https://t.me/{bot_me.username}?start=ref_{uid}"
+        u = get_user(uid)
+        refs = int(u.get("referals", 0) or 0)
+        spin_info = f"✅ Bisa Spin" if refs >= SPIN_MIN_REFS else f"🔒 Perlu {SPIN_MIN_REFS - refs} lagi"
+        await q.message.reply_text(
+            f"🎁 <b>REFERAL 1.000 RB</b>\n\n"
+            f"Bagikan link ini ke temanmu:\n<code>{link}</code>\n\n"
+            f"👥 Total referal: <b>{refs}</b>\n"
+            f"💰 Bonus: <b>+{REF_REWARD} RB</b> per teman\n"
+            f"🎰 Lucky Spin: {spin_info}\n\n"
+            f"Setiap ada yang join via link kamu, saldo kamu otomatis bertambah!",
+            parse_mode=ParseMode.HTML
+        )
+
+
+# ================= SIARAN HANDLERS =================
+async def handle_paid_siaran_media(update: Update, context: ContextTypes.DEFAULT_TYPE):
+    uid = update.effective_user.id
+    if uid not in awaiting_siaran_text:
+        return
+    await update.message.reply_text("❌ Hanya teks! Jangan sertakan media.")
+    raise ApplicationHandlerStop
+
+async def handle_paid_siaran_text(update: Update, context: ContextTypes.DEFAULT_TYPE):
+    uid = update.effective_user.id
+    if uid not in awaiting_siaran_text:
+        return
+    text = update.message.text or ""
+    if len(text) > 3800:
+        await update.message.reply_text("❌ Maksimal 3.800 karakter!")
+        raise ApplicationHandlerStop
+    info = awaiting_siaran_text.pop(uid)
+    pkg = info["package"]
+    text_html = getattr(update.message, "text_html", None) or text
+    queue_id = f"SIARAN-{random.randint(1000, 9999)}"
+    SIARAN_QUEUE.append({
+        "id": queue_id, "uid": uid, "package": pkg,
+        "text_html": text_html, "invoice_id": info["invoice_id"],
+    })
+    u = get_user(uid)
+    update_user(uid, total_siaran=int(u.get("total_siaran", 0) or 0) + 1)
+    await update.message.reply_text(
+        f"✅ <b>Pesanan siaran masuk antrean!</b>\n"
+        f"🧾 Kode: <code>{queue_id}</code>\n"
+        f"📦 Paket: <b>{SIARAN_LABELS.get(pkg, pkg)}</b>\n"
+        f"⏳ Antrean: {len(SIARAN_QUEUE)}\n"
+        f"⏱ Jeda: 10 menit",
+        parse_mode=ParseMode.HTML
+    )
+    raise ApplicationHandlerStop
+
+
+# ================= WD NUMBER =================
+async def receive_wd_number(update: Update, context: ContextTypes.DEFAULT_TYPE):
+    raw = (update.message.text or "").strip()
+    digits = "".join(ch for ch in raw if ch.isdigit())
+    if len(digits) < 8 or len(digits) > 15:
+        await update.message.reply_text("❌ Nomor tidak valid. 8-15 digit.\nKetik /cancel untuk batal.")
+        return WD_NUMBER
+
+    uid = update.effective_user.id
+    method = context.user_data.get("wd_method", "DANA")
+    u = get_user(uid)
+    saldo = int(u.get("saldo", 0) or 0)
+    if saldo < MIN_WD:
+        await update.message.reply_text(f"❌ Saldo tidak cukup! Minimal WD {format_rb(MIN_WD)}.")
+        return ConversationHandler.END
+
+    update_user(uid, saldo=0)
+    wib = datetime.utcnow() + timedelta(hours=7)
+    tanggal_str = wib.strftime("%d-%m-%Y %H:%M WIB")
+
+    nama_penerima = mask_name(update.effective_user)
+    user_id_masked = mask_id(uid)
+    nominal_str = format_rupiah(saldo)
+    nomor_masked = mask_phone(digits)
+    trx_masked = make_trx_id()
+
+    caption = (
+        "✅ <b>PENARIKAN BERHASIL</b>\n\n"
+        f"👤 Penerima: {nama_penerima}\n"
+        f"🆔 User ID: {user_id_masked}\n"
+        f"💰 Nominal: {nominal_str}\n"
+        f"💳 E-Wallet: {method}\n"
+        f"📱 Nomor: {nomor_masked}\n"
+        f"📅 Tanggal: {tanggal_str}\n"
+        f"🧾 Trx: {trx_masked}"
+    )
+
+    buf = generate_wd_receipt_image({
+        "nama": nama_penerima, "user_id": user_id_masked, "nominal": nominal_str,
+        "ewallet": method, "nomor": nomor_masked, "tanggal": tanggal_str, "trx": trx_masked,
+    })
+
+    try:
+        await update.message.reply_photo(photo=buf, caption=caption, parse_mode=ParseMode.HTML)
+    except Exception as e:
+        await update.message.reply_text(caption, parse_mode=ParseMode.HTML)
+        print(f"[wd send user error] {e}")
+
+    try:
+        buf.seek(0)
+        await context.bot.send_photo(chat_id=BUKTI_PAY_CHANNEL, photo=buf, caption=caption, parse_mode=ParseMode.HTML)
+    except Exception as e:
+        print(f"[wd send channel error] {e}")
+
+    context.user_data.pop("wd_method", None)
+    return ConversationHandler.END
+
+
+# ================= LOGIN MULTI AKUN =================
+async def login_cmd(update: Update, context: ContextTypes.DEFAULT_TYPE):
+    if not await ensure_verified(update, context):
+        return ConversationHandler.END
+    await update.message.reply_text(
+        "📱 Kirim nomor telepon akun:\n"
+        f"⚠️ Minimal <b>{MIN_GROUPS} grup</b>.\n"
+        "Contoh: <code>+628123456789</code>\n\nKetik /cancel untuk batal.",
+        parse_mode=ParseMode.HTML
+    )
+    return PHONE
+
+async def receive_phone(update: Update, context: ContextTypes.DEFAULT_TYPE):
+    phone = update.message.text.strip().replace(" ", "").replace("-", "")
+    if not phone.startswith("+"):
+        phone = "+" + phone
+    if phone in active_sessions:
+        await update.message.reply_text(f"⚠️ Nomor {phone} sudah login.")
+        return ConversationHandler.END
+
+    client = TelegramClient(session_path(phone), API_ID, API_HASH)
+    await client.connect()
+    try:
+        sent = await client.send_code_request(phone)
+    except Exception as e:
+        await update.message.reply_text(f"❌ Gagal kirim OTP: {e}")
+        await client.disconnect()
+        return ConversationHandler.END
+
+    pending_login[phone] = {
+        "client": client, "hash": sent.phone_code_hash,
+        "chat_id": update.effective_chat.id, "owner": update.effective_user.id,
+    }
+    await update.message.reply_text("📩 OTP dikirim.\nMasukkan kode OTP:")
+    return CODE
+
+def _pending_by_chat(chat_id):
+    for p, d in pending_login.items():
+        if d["chat_id"] == chat_id:
+            return p
+    return None
+
+async def receive_code(update: Update, context: ContextTypes.DEFAULT_TYPE):
+    code = update.message.text.strip().replace(" ", "").replace("-", "")
+    phone = _pending_by_chat(update.effective_chat.id)
+    if not phone:
+        await update.message.reply_text("Tidak ada proses login. Ketik /login.")
+        return ConversationHandler.END
+    data = pending_login[phone]
+    client = data["client"]
+    try:
+        await client.sign_in(phone=phone, code=code, phone_code_hash=data["hash"])
+    except SessionPasswordNeededError:
+        await update.message.reply_text("🔐 Akun pakai 2FA. Masukkan password:")
+        return PASSWORD
+    except Exception as e:
+        await update.message.reply_text(f"❌ Kode salah: {e}\nCoba lagi atau /cancel.")
+        return CODE
+    await finish_login(update, phone)
+    return ConversationHandler.END
+
+async def receive_password(update: Update, context: ContextTypes.DEFAULT_TYPE):
+    password = update.message.text.strip()
+    phone = _pending_by_chat(update.effective_chat.id)
+    if not phone:
+        return ConversationHandler.END
+    client = pending_login[phone]["client"]
+    try:
+        await client.sign_in(password=password)
+    except Exception as e:
+        await update.message.reply_text(f"❌ Password salah: {e}")
+        return PASSWORD
+    await finish_login(update, phone)
+    return ConversationHandler.END
+
+async def finish_login(update, phone):
+    data = pending_login.pop(phone)
+    client = data["client"]
+    me = await client.get_me()
+    owner = data["owner"]
+
+    await update.message.reply_text("⏳ Cek jumlah grup akun...")
+    group_count = await count_userbot_groups(client)
+    if group_count is None:
+        await update.message.reply_text("❌ Gagal cek grup. Coba login ulang.")
+        try:
+            await client.disconnect()
+        except Exception:
+            pass
+        return
+
+    if group_count < MIN_GROUPS:
+        try:
+            await client.log_out()
+        except Exception:
+            try:
+                await client.disconnect()
+            except Exception:
+                pass
+        remove_session_files(phone)
+        owners = load_owners()
+        owners.pop(phone, None)
+        save_owners(owners)
+        await update.message.reply_text(
+            f"❌ <b>AKUN DITOLAK &amp; AUTO LOGOUT!</b>\n\n"
+            f"👤 {me.first_name}\n📞 {phone}\n"
+            f"👥 Grup: <b>{group_count}</b> | Minimal: <b>{MIN_GROUPS}</b>",
+            parse_mode=ParseMode.HTML
+        )
+        return
+
+    active_sessions[phone] = {"client": client, "user": me, "owner": owner, "group_count": group_count}
+    register_userbot_handlers(client, phone)
+    owners = load_owners()
+    owners[phone] = {"owner": owner, "group_count": group_count,
+                     "first_name": me.first_name, "username": me.username or ""}
+    save_owners(owners)
+    await update.message.reply_text(
+        f"✅ <b>Akun ditambahkan!</b>\n"
+        f"👤 {me.first_name} (@{me.username or '-'})\n"
+        f"📞 {phone}\n"
+        f"👥 Grup: <b>{group_count}</b> ✅\n"
+        f"📱 Total akun kamu: {count_user_accounts(owner)}",
+        parse_mode=ParseMode.HTML
+    )
+
+async def cancel_cmd(update: Update, context: ContextTypes.DEFAULT_TYPE):
+    phone = _pending_by_chat(update.effective_chat.id)
+    if phone:
+        try:
+            await pending_login[phone]["client"].disconnect()
+        except Exception:
+            pass
+        pending_login.pop(phone, None)
+    context.user_data.pop("wd_method", None)
+    awaiting_siaran_text.pop(update.effective_user.id, None)
+    await update.message.reply_text("❌ Dibatalkan.")
+    return ConversationHandler.END
+
+
+# ================= CEK GRUP & DEBUG =================
+async def cek_grup_cmd(update: Update, context: ContextTypes.DEFAULT_TYPE):
+    if not await ensure_verified(update, context):
+        return
+    uid = update.effective_user.id
+    mine = [(p, s) for p, s in active_sessions.items() if s.get("owner") == uid]
+    if not mine:
+        await update.message.reply_text(f"📭 Belum ada akun ter-login.\nMinimal {MIN_GROUPS} grup per akun.")
+        return
+    lines = [f"📊 <b>CEK GRUP AKUN UBOT</b>\nMinimal: {MIN_GROUPS} grup/akun\n"]
+    total = 0
+    for phone, s in mine:
+        gc = await count_userbot_groups(s["client"])
+        if gc is None:
+            gc = int(s.get("group_count", 0) or 0)
+        else:
+            s["group_count"] = gc
+        total += gc
+        status = "✅" if gc >= MIN_GROUPS else "❌"
+        lines.append(f"• <code>{phone}</code> — {s['user'].first_name}\n  👥 {gc} grup {status}")
+    lines.append(f"\n📱 Total akun: {len(mine)} | 👥 Total grup: {total}")
+    await update.message.reply_text("\n".join(lines), parse_mode=ParseMode.HTML)
+
+async def debug_akun_cmd(update: Update, context: ContextTypes.DEFAULT_TYPE):
+    uid = update.effective_user.id
+    u = get_user(uid)
+    lines = [
+        f"uid={uid}",
+        f"saldo={format_rb(u.get('saldo', 0))}",
+        f"referal={u.get('referals', 0)}",
+        f"active_sessions={len(active_sessions)}",
+        f"count_user_accounts={count_user_accounts(uid)}",
+        f"total_groups={total_user_groups(uid)}",
+    ]
+    for phone, s in active_sessions.items():
+        usr = s.get("user")
+        lines.append(f"• {phone} | owner={s.get('owner')} | grup={s.get('group_count')} | {getattr(usr, 'first_name', '-')}")
+    await update.message.reply_text("\n".join(lines))
+
+
+# ================= SIARAN WORKER =================
+async def siaran_worker(app: Application):
+    global SIARAN_CURRENT
+    await asyncio.sleep(5)
+    while True:
+        if SIARAN_QUEUE:
+            item = SIARAN_QUEUE.pop(0)
+            SIARAN_CURRENT = item
+            pkg = item["package"]
+            text_html = item["text_html"]
+            if pkg in ("channel", "both"):
+                for ch in SIARAN_BOT_CHANNELS:
+                    try:
+                        await app.bot.send_message(chat_id=ch, text=text_html, parse_mode=ParseMode.HTML)
+                    except Exception as e:
+                        print(f"[siaran channel error] {ch}: {e}")
+            if pkg in ("bot", "both"):
+                db = load_db()
+                for target_uid in db.keys():
+                    try:
+                        await app.bot.send_message(chat_id=int(target_uid), text=text_html, parse_mode=ParseMode.HTML)
+                    except Exception:
+                        pass
+            SIARAN_CURRENT = None
+            await asyncio.sleep(SIARAN_DELAY)
+        else:
+            await asyncio.sleep(10)
+
+
+# ================= BROADCAST =================
+async def instant_broadcast_cmd(update: Update, context: ContextTypes.DEFAULT_TYPE):
+    if not await ensure_verified(update, context):
+        return
+    uid = update.effective_user.id
+    if count_user_accounts(uid) == 0:
+        await update.message.reply_text("⚠️ Belum ada akun ubot. Login dulu via 🚀 MULAI BLAST (SEWA AKUN).")
+        return
+    if uid in blast_tasks and not blast_tasks[uid].done():
+        await update.message.reply_text("⚠️ Broadcast masih berjalan. Ketik /stopblast dulu.")
+        return
+
+    print(f"[broadcast] mengirim pesan: {BROADCAST_MESSAGE}")
+    stop_flags[uid] = asyncio.Event()
+    blast_tasks[uid] = asyncio.create_task(run_blast(uid, "broadcast", BROADCAST_MESSAGE, context))
+    await update.message.reply_text(
+        "🚀 <b>Broadcast dimulai ke semua grup ubot!</b>\n\n"
+        f"📝 <b>Pesan Broadcast:</b>\n<blockquote>{BROADCAST_MESSAGE}</blockquote>\n"
+        f"💸 Reward: +{REWARD_PER_SEND} Perak / chat\n"
+        "⛔ Ketik /stopblast untuk menghentikan.",
+        parse_mode=ParseMode.HTML
+    )
+
+async def set_delay_cmd(update: Update, context: ContextTypes.DEFAULT_TYPE):
+    if not await ensure_verified(update, context):
+        return
+    if not context.args:
+        await update.message.reply_text("Usage: <code>/setjeda &lt;detik&gt;</code>\nContoh: <code>/setjeda 3</code>", parse_mode=ParseMode.HTML)
+        return
+    try:
+        d = int(context.args[0])
+        if d < 1:
+            raise ValueError
+    except ValueError:
+        await update.message.reply_text("❌ Masukkan angka detik (minimal 1).")
+        return
+    update_user(update.effective_user.id, delay=d)
+    await update.message.reply_text(f"⏱ Jeda broadcast: {d} detik.")
+
+async def stop_blast_cmd(update: Update, context: ContextTypes.DEFAULT_TYPE):
+    if not await ensure_verified(update, context):
+        return
+    uid = update.effective_user.id
+    if uid in stop_flags:
+        stop_flags[uid].set()
+    task = blast_tasks.get(uid)
+    if task and not task.done():
+        task.cancel()
+    await update.message.reply_text("🛑 Broadcast dihentikan.")
+
+async def run_blast(uid: int, mode: str, text: str, context: ContextTypes.DEFAULT_TYPE):
+    if mode == "broadcast":
+        text = BROADCAST_MESSAGE
+    stop_event = stop_flags[uid]
+    u = get_user(uid)
+    delay = int(u.get("delay", DEFAULT_DELAY) or DEFAULT_DELAY)
+    daily = int(u.get("daily_sent", 0) or 0)
+    clients = [s["client"] for s in active_sessions.values() if s.get("owner") == uid]
+    random.shuffle(clients)
+    if not clients:
+        try:
+            await context.bot.send_message(uid, "⚠️ Tidak ada akun aktif. Login dulu.")
+        except Exception:
+            pass
+        return
+
+    total_sent = 0
+    cur_saldo = int(get_user(uid).get("saldo", 0) or 0)
+
+    progress_msg = None
+    try:
+        progress_msg = await context.bot.send_message(
+            uid,
+            f"🚀 <b>BROADCAST DIMULAI</b>\n"
+            f"📝 {BROADCAST_MESSAGE[:120]}...\n\n"
+            f"✉️ Terkirim: <b>0</b> pesan\n"
+            f"💸 Reward: +{REWARD_PER_SEND} Perak / pesan\n"
+            f"💰 Saldo: <b>{format_rb(cur_saldo)}</b>",
+            parse_mode=ParseMode.HTML
+        )
+    except Exception:
+        pass
+
+    async def on_sent():
+        nonlocal total_sent, daily, cur_saldo
+        total_sent += 1
+        cur_saldo, daily, _ = add_user_stats(uid, saldo_delta=REWARD_PER_SEND, daily_delta=1)
+        if progress_msg:
+            try:
+                await progress_msg.edit_text(
+                    f"🔄 <b>BROADCAST REAL-TIME</b>\n"
+                    f"✉️ Terkirim: <b>{total_sent}</b> pesan\n"
+                    f"💸 Reward: +{REWARD_PER_SEND} Perak / pesan\n"
+                    f"💰 Saldo Terkini: <b>{format_rb(cur_saldo)}</b>\n"
+                    f"📊 Harian: {daily}/{MAX_DAILY}",
+                    parse_mode=ParseMode.HTML
+                )
+            except Exception:
+                pass
+
+    for client in clients:
+        if stop_event.is_set() or daily >= MAX_DAILY:
+            break
+        try:
+            targets = []
+            for archived in (False, True):
+                async for d in client.iter_dialogs(archived=archived):
+                    ent = getattr(d, "entity", None)
+                    if bool(getattr(d, "is_group", False)) or bool(
+                        getattr(d, "is_channel", False) and getattr(ent, "megagroup", False)
+                    ):
+                        targets.append(ent)
+                    if len(targets) >= MAX_PER_GROUP:
+                        break
+                if len(targets) >= MAX_PER_GROUP:
+                    break
+            for target in targets:
+                if stop_event.is_set() or daily >= MAX_DAILY:
+                    break
+                try:
+                    await client.send_message(target, text)
+                    await on_sent()
+                except FloodWaitError as e:
+                    await asyncio.sleep(e.seconds)
+                except Exception:
+                    pass
+                await asyncio.sleep(delay)
+        except Exception as e:
+            print(f"[broadcast] error: {e}")
+
+    cur_saldo = int(get_user(uid).get("saldo", 0) or 0)
+    try:
+        if progress_msg:
+            await progress_msg.edit_text(
+                f"✅ <b>BROADCAST SELESAI</b>\n"
+                f"✉️ Total Terkirim: <b>{total_sent}</b> pesan\n"
+                f"💸 Saldo Bertambah: +<b>{format_perak(total_sent * REWARD_PER_SEND)}</b>\n"
+                f"💰 Saldo Sekarang: <b>{format_rb(cur_saldo)}</b>",
+                parse_mode=ParseMode.HTML
+            )
+    except Exception:
+        pass
+
+
+# ================= TRIVIA ANSWER =================
+async def receive_trivia_answer(update: Update, context: ContextTypes.DEFAULT_TYPE):
+    uid = update.effective_user.id
+    ans = update.message.text.strip().lower()
+    state = quiz_state.get(uid)
+    if not state:
+        return ConversationHandler.END
+    if ans == state["answer"].lower():
+        reward = int(state.get("reward", MISI_REWARD))
+        new_saldo, _, _ = add_user_stats(uid, saldo_delta=reward)
+        await update.message.reply_text(
+            f"✅ <b>Jawaban benar!</b>\n"
+            f"💰 Saldo bertambah: <b>+{MISI_REWARD} Perak</b>\n"
+            f"💼 Saldo sekarang: <b>{format_rb(new_saldo)}</b>",
+            parse_mode=ParseMode.HTML
+        )
+    else:
+        await update.message.reply_text(f"❌ Jawaban salah. Yang benar: {state['answer']}")
+    quiz_state.pop(uid, None)
+    return ConversationHandler.END
+
+
+# ================= AUTO-LOAD SESSION =================
+async def post_init(app: Application):
+    print("[startup] Loading saved sessions...")
+    db = load_db()
+    print(f"[startup] users tersimpan: {len(db)} user (saldo tetap aman)")
+    owners = load_owners()
+    changed = False
+
+    for fname in os.listdir(SESSION_DIR):
+        if not fname.endswith(".session"):
+            continue
+        phone = "+" + fname.replace(".session", "")
+        info = owners.get(phone, {})
+        owner = int(info.get("owner", 0) or 0)
+        if owner == 0 and DEFAULT_OWNER_ID:
+            owner = DEFAULT_OWNER_ID
+        stored_gc = int(info.get("group_count", 0) or 0)
+
+        client = None
+        try:
+            client = TelegramClient(session_path(phone), API_ID, API_HASH)
+            await client.connect()
+            if not await client.is_user_authorized():
+                await client.disconnect()
+                continue
+            me = await client.get_me()
+            gc = await count_userbot_groups(client)
+            if gc is None:
+                gc = stored_gc
+            if gc < MIN_GROUPS:
+                print(f"[startup] ❌ {phone} hanya {gc} grup < {MIN_GROUPS}")
+                try:
+                    await client.log_out()
+                except Exception:
+                    try:
+                        await client.disconnect()
+                    except Exception:
+                        pass
+                remove_session_files(phone)
+                owners.pop(phone, None)
+                changed = True
+                continue
+            active_sessions[phone] = {"client": client, "user": me, "owner": owner, "group_count": gc}
+            register_userbot_handlers(client, phone)
+            owners[phone] = {"owner": owner, "group_count": gc,
+                             "first_name": me.first_name, "username": me.username or ""}
+            changed = True
+            print(f"[startup] ✅ {phone} ({me.first_name}) | {gc} grup | owner={owner}")
+        except Exception as e:
+            print(f"[startup] ❌ {phone}: {e}")
+            try:
+                if client:
+                    await client.disconnect()
+            except Exception:
+                pass
+    if changed:
+        save_owners(owners)
+    asyncio.create_task(siaran_worker(app))
+
+
+# ================= MAIN =================
+def main():
+    request = HTTPXRequest(
+        connection_pool_size=8,
+        connect_timeout=30.0,
+        read_timeout=30.0,
+        write_timeout=30.0,
+        pool_timeout=15.0,
+    )
+    app = Application.builder().token(BOT_TOKEN).request(request).post_init(post_init).build()
+
+    conv = ConversationHandler(
+        entry_points=[
+            CommandHandler("login", login_cmd),
+            CallbackQueryHandler(conv_entry_callback, pattern="^(sewa|misi_math|misi_trivia|wd_ewallet_.*)$"),
+        ],
+        states={
+            PHONE: [MessageHandler(filters.TEXT & ~filters.COMMAND, receive_phone)],
+            CODE: [MessageHandler(filters.TEXT & ~filters.COMMAND, receive_code)],
+            PASSWORD: [MessageHandler(filters.TEXT & ~filters.COMMAND, receive_password)],
+            TRIVIA_ANSWER: [MessageHandler(filters.TEXT & ~filters.COMMAND, receive_trivia_answer)],
+            WD_NUMBER: [MessageHandler(filters.TEXT & ~filters.COMMAND, receive_wd_number)],
+        },
+        fallbacks=[CommandHandler("cancel", cancel_cmd)],
+        allow_reentry=True,
+        per_message=False,
+    )
+
+    app.add_handler(MessageHandler(filters.TEXT & ~filters.COMMAND, handle_paid_siaran_text), group=-1)
+    app.add_handler(MessageHandler(
+        filters.PHOTO | filters.VIDEO | filters.Document.ALL | filters.Sticker.ALL | filters.AUDIO | filters.VOICE,
+        handle_paid_siaran_media
+    ), group=-1)
+
+    app.add_handler(conv)
+    app.add_handler(CommandHandler("start", start_cmd))
+    app.add_handler(CommandHandler("cancel", cancel_cmd))
+    app.add_handler(CommandHandler("mulai", instant_broadcast_cmd))
+    app.add_handler(CommandHandler("broadcast", instant_broadcast_cmd))
+    app.add_handler(CommandHandler("setjeda", set_delay_cmd))
+    app.add_handler(CommandHandler("stopblast", stop_blast_cmd))
+    app.add_handler(CommandHandler("cekgrup", cek_grup_cmd))
+    app.add_handler(CommandHandler("debugakun", debug_akun_cmd))
+
+    app.add_handler(CallbackQueryHandler(
+        button_handler,
+        pattern="^(check_verify|menu_utama|menu_panduan|menu_siaran|siaran_status|menu_misi|misi_absen|misi_spin|saldo|wd|referal|do_broadcast|siaran_buy_.*|check_qris_.*|cancel_qris_.*)$"
+    ))
+
+    print("🤖 BLAZZXINO / BLAST Pedia Userbot (MeldaPay QRIS) running...")
+    app.run_polling(allowed_updates=Update.ALL_TYPES, bootstrap_retries=5, close_loop=False)
+
+
+if __name__ == "__main__":
+    main()
